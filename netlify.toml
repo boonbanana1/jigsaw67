@@ -2,8 +2,6 @@
   publish = "public"
   functions = "netlify/functions"
 
-# ห้ามใส่ Token ในไฟล์นี้ ให้ตั้งใน Netlify > Environment variables
-
 [[headers]]
   for = "/*"
   [headers.values]

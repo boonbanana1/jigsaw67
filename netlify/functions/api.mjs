@@ -1,9 +1,12 @@
 /* =====================================================================
    API ของเกมจิ๊กซอว์  (ทำงานบนเซิร์ฟเวอร์ของ Netlify)
-   - Token ของ Turso อ่านจาก Environment variables เท่านั้น ไม่เคยส่งให้เบราว์เซอร์
    - เบราว์เซอร์ส่ง SQL เองไม่ได้ เรียกได้เฉพาะ "คำสั่ง" ที่เขียนไว้ในไฟล์นี้
    ===================================================================== */
 import { randomInt, randomUUID } from 'node:crypto';
+import { MissingDatabaseConnectionError } from '@netlify/database';
+import { and, eq, getColumns, gt, isNull, lt } from 'drizzle-orm';
+import { getDb } from '../../db/index.js';
+import { gameRooms, games, results } from '../../db/schema.js';
 
 const SIZES = [9, 16, 25, 36, 49, 64];
 const MAX_BODY = 400_000;      // ตัวอักษร
@@ -15,56 +18,6 @@ class ApiError extends Error {
   constructor(message, status = 400){ super(message); this.status = status; }
 }
 const check = (ok, message, status) => { if (!ok) throw new ApiError(message, status); };
-
-/* ---------- คุยกับ Turso ---------- */
-function toArg(v){
-  if (v === null || v === undefined) return { type: 'null' };
-  if (typeof v === 'number') return { type: 'integer', value: String(Math.trunc(v)) };
-  return { type: 'text', value: String(v) };
-}
-
-async function sql(query, params = []){
-  const base = process.env.TURSO_DATABASE_URL, token = process.env.TURSO_AUTH_TOKEN;
-  check(base && token, 'เซิร์ฟเวอร์ยังไม่ได้ตั้งค่าฐานข้อมูล', 503);
-  const url = base.trim().replace(/^libsql:\/\//, 'https://').replace(/\/$/, '') + '/v2/pipeline';
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + token.trim(), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ requests: [
-      { type: 'execute', stmt: { sql: query, args: params.map(toArg) } },
-      { type: 'close' }
-    ]})
-  });
-  if (!res.ok) throw new Error('Turso HTTP ' + res.status);
-  const r = (await res.json()).results[0];
-  if (r.type === 'error') throw new Error(r.error.message);
-  const { cols, rows, affected_row_count } = r.response.result;
-  const out = rows.map(row => Object.fromEntries(row.map((c, i) =>
-    [cols[i].name, c.type === 'null' ? null : c.type === 'integer' ? Number(c.value) : c.value])));
-  out.affected = affected_row_count;
-  return out;
-}
-
-let tablesReady = null;
-function initTables(){
-  tablesReady ??= (async () => {
-    await sql(`CREATE TABLE IF NOT EXISTS results (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, player_name TEXT NOT NULL, pieces INTEGER NOT NULL,
-      time_ms INTEGER NOT NULL, moves INTEGER NOT NULL, mode TEXT NOT NULL,
-      room_code TEXT, created_at TEXT NOT NULL)`);
-    await sql(`CREATE TABLE IF NOT EXISTS games (
-      id TEXT PRIMARY KEY, player_name TEXT NOT NULL, pieces INTEGER NOT NULL,
-      order_json TEXT NOT NULL, mode TEXT NOT NULL, started_at INTEGER NOT NULL,
-      done INTEGER NOT NULL DEFAULT 0)`);
-    await sql(`CREATE TABLE IF NOT EXISTS game_rooms (
-      code TEXT PRIMARY KEY, pieces INTEGER NOT NULL, image TEXT NOT NULL, order_json TEXT NOT NULL,
-      host_name TEXT NOT NULL, host_key TEXT NOT NULL, guest_name TEXT, guest_key TEXT,
-      started_at INTEGER, host_progress INTEGER NOT NULL DEFAULT 0,
-      guest_progress INTEGER NOT NULL DEFAULT 0, host_time INTEGER, guest_time INTEGER,
-      created_at INTEGER NOT NULL)`);
-  })().catch(e => { tablesReady = null; throw e; });
-  return tablesReady;
-}
 
 /* ---------- ตรวจข้อมูลที่รับเข้ามา ---------- */
 function cleanName(v){
@@ -110,15 +63,14 @@ function officialTime(startedAt, clientMs){
   return ok ? clientMs : elapsed;
 }
 
-const addResult = (name, pieces, time, moves, mode, room) =>
-  sql(`INSERT INTO results (player_name, pieces, time_ms, moves, mode, room_code, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`, [name, pieces, time, moves, mode, room, new Date().toISOString()]);
+const addResult = (db, name, pieces, time, moves, mode, room) =>
+  db.insert(results).values({ player_name: name, pieces, time_ms: time, moves, mode, room_code: room });
+
+const { image: roomImage, ...roomSeatColumns } = getColumns(gameRooms);
 
 // หาห้อง และตรวจว่าผู้เรียกเป็น host หรือ guest ของห้องนั้นจริง
-async function seat(body){
-  const [room] = await sql(`SELECT code, pieces, order_json, host_name, host_key, guest_name, guest_key,
-      started_at, host_progress, guest_progress, host_time, guest_time
-      FROM game_rooms WHERE code = ?`, [String(body.code)]);
+async function seat(db, body){
+  const [room] = await db.select(roomSeatColumns).from(gameRooms).where(eq(gameRooms.code, String(body.code)));
   const key = String(body.key || '');
   const me = !room ? null : key === room.host_key ? 'host' : key === room.guest_key ? 'guest' : null;
   check(me, 'ไม่มีสิทธิ์ในห้องนี้', 403);
@@ -127,83 +79,92 @@ async function seat(body){
 
 /* ---------- คำสั่งที่เบราว์เซอร์เรียกได้ ---------- */
 const actions = {
-  async board({ pieces }){
-    const p = pieces ? cleanPieces(pieces) : null;
-    const rows = await sql(`SELECT player_name, pieces, time_ms, moves, mode, created_at FROM results
-      ${p ? 'WHERE pieces = ?' : ''} ORDER BY time_ms ASC LIMIT 20`, p ? [p] : []);
+  async board(db, { pieces }){
+    const filter = pieces ? eq(results.pieces, cleanPieces(pieces)) : undefined;
+    const rows = await db.select({
+      player_name: results.player_name, pieces: results.pieces, time_ms: results.time_ms,
+      moves: results.moves, mode: results.mode, created_at: results.created_at
+    }).from(results).where(filter).orderBy(results.time_ms).limit(20);
     return { rows };
   },
 
   // โหมดคนเดียว / ผลัดกัน : เซิร์ฟเวอร์เป็นคนสลับชิ้นและเริ่มจับเวลา
-  async startGame({ name, pieces, mode, sameAs }){
+  async startGame(db, { name, pieces, mode, sameAs }){
     check(mode === 'solo' || mode === 'turn', 'โหมดไม่ถูกต้อง');
     const player = cleanName(name);
     let n, orderJson;
     if (sameAs){     // คนที่ 2 ของโหมดผลัดกัน ได้ชิ้นสลับเหมือนคนแรก
-      const [g] = await sql(`SELECT pieces, order_json FROM games WHERE id = ? AND mode = 'turn'`, [String(sameAs)]);
+      const [g] = await db.select({ pieces: games.pieces, order_json: games.order_json }).from(games)
+        .where(and(eq(games.id, String(sameAs)), eq(games.mode, 'turn')));
       check(g, 'ไม่พบเกมก่อนหน้า', 404);
       n = g.pieces; orderJson = g.order_json;
     } else {
       n = cleanPieces(pieces); orderJson = JSON.stringify(shuffle(n));
     }
     const id = randomUUID(), startsIn = 3000;
-    await sql('DELETE FROM games WHERE started_at < ?', [Date.now() - DAY]);
-    await sql(`INSERT INTO games (id, player_name, pieces, order_json, mode, started_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      [id, player, n, orderJson, mode, Date.now() + startsIn]);
+    await db.delete(games).where(lt(games.started_at, Date.now() - DAY));
+    await db.insert(games).values({
+      id, player_name: player, pieces: n, order_json: orderJson, mode, started_at: Date.now() + startsIn
+    });
     return { gameId: id, order: JSON.parse(orderJson), startsIn };
   },
 
-  async finishGame({ gameId, swaps, timeMs }){
-    const [g] = await sql('SELECT * FROM games WHERE id = ?', [String(gameId)]);
+  async finishGame(db, { gameId, swaps, timeMs }){
+    const [g] = await db.select().from(games).where(eq(games.id, String(gameId)));
     check(g, 'ไม่พบเกมนี้', 404);
     const moves = replay(g.order_json, swaps);
     const time = officialTime(g.started_at, timeMs);
-    const upd = await sql('UPDATE games SET done = 1 WHERE id = ? AND done = 0', [g.id]);
-    check(upd.affected, 'เกมนี้บันทึกผลไปแล้ว', 409);
-    await addResult(g.player_name, g.pieces, time, moves, g.mode, null);
+    await db.transaction(async transaction => {
+      const [updated] = await transaction.update(games).set({ done: true })
+        .where(and(eq(games.id, g.id), eq(games.done, false))).returning({ id: games.id });
+      check(updated, 'เกมนี้บันทึกผลไปแล้ว', 409);
+      await addResult(transaction, g.player_name, g.pieces, time, moves, g.mode, null);
+    });
     return { time_ms: time, moves };
   },
 
-  async createRoom({ name, pieces, image }){
+  async createRoom(db, { name, pieces, image }){
     const player = cleanName(name), n = cleanPieces(pieces);
     check(typeof image === 'string' && image.length <= MAX_IMAGE
       && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(image), 'รูปภาพไม่ถูกต้องหรือใหญ่เกินไป');
-    await sql('DELETE FROM game_rooms WHERE created_at < ?', [Date.now() - DAY]);
-    const key = randomUUID(), order = shuffle(n);
-    for (let i = 0; ; i++){
+    await db.delete(gameRooms).where(lt(gameRooms.created_at, Date.now() - DAY));
+    const key = randomUUID(), order = shuffle(n), orderJson = JSON.stringify(order);
+    for (let attempt = 0; attempt < 5; attempt++){
       const code = String(randomInt(100000, 1000000));
-      try {
-        await sql(`INSERT INTO game_rooms (code, pieces, image, order_json, host_name, host_key, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`, [code, n, image, JSON.stringify(order), player, key, Date.now()]);
-        return { code, key, order };
-      } catch (e){
-        if (i >= 4 || !/UNIQUE|constraint/i.test(e.message)) throw e;
-      }
+      const [room] = await db.insert(gameRooms).values({
+        code, pieces: n, image, order_json: orderJson, host_name: player, host_key: key, created_at: Date.now()
+      }).onConflictDoNothing({ target: gameRooms.code }).returning({ code: gameRooms.code });
+      if (room) return { code, key, order };
     }
+    throw new ApiError('สร้างห้องไม่ได้ ลองใหม่อีกครั้ง', 503);
   },
 
-  async joinRoom({ name, code }){
+  async joinRoom(db, { name, code }){
     const player = cleanName(name), key = randomUUID();
-    check(/^\d{6}$/.test(code), 'รหัสห้องต้องเป็นตัวเลข 6 หลัก');
-    const upd = await sql(`UPDATE game_rooms SET guest_name = ?, guest_key = ?
-      WHERE code = ? AND guest_key IS NULL AND started_at IS NULL AND created_at > ?`,
-      [player, key, code, Date.now() - 3_600_000]);
-    check(upd.affected, 'ไม่พบห้องนี้ หรือห้องเต็ม/หมดอายุแล้ว', 404);
-    const [r] = await sql('SELECT pieces, image, order_json, host_name FROM game_rooms WHERE code = ?', [code]);
+    check(typeof code === 'string' && /^\d{6}$/.test(code), 'รหัสห้องต้องเป็นตัวเลข 6 หลัก');
+    const [r] = await db.update(gameRooms).set({ guest_name: player, guest_key: key })
+      .where(and(eq(gameRooms.code, code), isNull(gameRooms.guest_key), isNull(gameRooms.started_at),
+        gt(gameRooms.created_at, Date.now() - 3_600_000)))
+      .returning({ pieces: gameRooms.pieces, image: roomImage, order_json: gameRooms.order_json, host_name: gameRooms.host_name });
+    check(r, 'ไม่พบห้องนี้ หรือห้องเต็ม/หมดอายุแล้ว', 404);
     return { key, pieces: r.pieces, image: r.image, order: JSON.parse(r.order_json), hostName: r.host_name };
   },
 
-  async startRoom(body){
-    const { room, me } = await seat(body);
+  async startRoom(db, body){
+    const { room, me } = await seat(db, body);
     check(me === 'host', 'เฉพาะเจ้าของห้องที่กดเริ่มได้', 403);
     check(room.guest_name, 'ยังไม่มีผู้เล่นคนที่ 2');
-    await sql('UPDATE game_rooms SET started_at = ? WHERE code = ? AND started_at IS NULL', [Date.now() + 4000, room.code]);
-    const [r] = await sql('SELECT started_at FROM game_rooms WHERE code = ?', [room.code]);
-    return { startsIn: r.started_at - Date.now() };
+    const fields = { started_at: gameRooms.started_at };
+    const match = eq(gameRooms.code, room.code);
+    const [started] = await db.update(gameRooms).set({ started_at: Date.now() + 4000 })
+      .where(and(match, isNull(gameRooms.started_at))).returning(fields);
+    const [current] = started ? [started] : await db.select(fields).from(gameRooms).where(match);
+    check(current, 'ไม่พบห้องนี้', 404);
+    return { startsIn: current.started_at - Date.now() };
   },
 
-  async roomState(body){
-    const { room, opp } = await seat(body);
+  async roomState(db, body){
+    const { room, opp } = await seat(db, body);
     return {
       guestName: room.guest_name,
       startsIn: room.started_at === null ? null : room.started_at - Date.now(),
@@ -212,26 +173,37 @@ const actions = {
     };
   },
 
-  async progress(body){
-    const { room, me } = await seat(body);
+  async progress(db, body){
+    const { room, me } = await seat(db, body);
     check(Number.isInteger(body.value) && body.value >= 0 && body.value <= 100, 'ค่าไม่ถูกต้อง');
-    await sql(`UPDATE game_rooms SET ${me}_progress = ? WHERE code = ? AND ${me}_time IS NULL`, [body.value, room.code]);
+    await db.update(gameRooms).set({ [`${me}_progress`]: body.value })
+      .where(and(eq(gameRooms.code, room.code), isNull(gameRooms[`${me}_time`])));
     return {};
   },
 
-  async finishRoom(body){
-    const { room, me } = await seat(body);
+  async finishRoom(db, body){
+    const { room, me } = await seat(db, body);
     check(room.started_at !== null, 'เกมยังไม่เริ่ม');
     let time = -1, moves = 0;                        // -1 = ยอมแพ้
     if (!body.giveUp){
       moves = replay(room.order_json, body.swaps);
       time = officialTime(room.started_at, body.timeMs);
     }
-    const upd = await sql(`UPDATE game_rooms SET ${me}_time = ?, ${me}_progress = ?
-      WHERE code = ? AND ${me}_time IS NULL`, [time, time < 0 ? room[`${me}_progress`] : 100, room.code]);
-    if (!upd.affected) return { time_ms: room[`${me}_time`], moves };   // ส่งซ้ำ: ไม่บันทึกเพิ่ม
-    if (time >= 0) await addResult(room[`${me}_name`], room.pieces, time, moves, 'online', room.code);
-    return { time_ms: time, moves };
+    const timeField = `${me}_time`;
+    const fields = { time_ms: gameRooms[timeField] };
+    const match = eq(gameRooms.code, room.code);
+    const updates = time < 0 ? { [timeField]: time } : { [timeField]: time, [`${me}_progress`]: 100 };
+    return db.transaction(async transaction => {
+      const [updated] = await transaction.update(gameRooms).set(updates)
+        .where(and(match, isNull(gameRooms[timeField]))).returning(fields);
+      if (!updated){
+        const [current] = await transaction.select(fields).from(gameRooms).where(match);
+        check(current, 'ไม่พบห้องนี้', 404);
+        return { time_ms: current.time_ms, moves };
+      }
+      if (time >= 0) await addResult(transaction, room[`${me}_name`], room.pieces, time, moves, 'online', room.code);
+      return { time_ms: updated.time_ms, moves };
+    });
   }
 };
 
@@ -252,11 +224,11 @@ export default async req => {
     try { body = JSON.parse(text); } catch { throw new ApiError('รูปแบบคำขอไม่ถูกต้อง'); }
     check(body && Object.hasOwn(actions, body.action), 'ไม่รู้จักคำสั่งนี้');
 
-    await initTables();
-    return json(await actions[body.action](body));
+    return json(await actions[body.action](getDb(), body));
   } catch (e){
     if (e instanceof ApiError) return json({ error: e.message }, e.status);
-    console.error(e);      // รายละเอียดดูได้ใน Netlify > Logs ไม่ส่งให้ผู้เล่น
+    if (e instanceof MissingDatabaseConnectionError) return json({ error: 'เซิร์ฟเวอร์ยังไม่ได้ตั้งค่าฐานข้อมูล' }, 503);
+    console.error('Puzzle API request failed');
     return json({ error: 'เซิร์ฟเวอร์ขัดข้อง ลองใหม่อีกครั้ง' }, 500);
   }
 };
